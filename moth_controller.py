@@ -129,8 +129,15 @@ class MothController:
     def _load_config(self, config_path: str) -> dict:
         """Load configuration from JSON file"""
         try:
-            with open(config_path, 'r', encoding='utf-8') as f:
+            with open(config_path, 'r', encoding='utf-8-sig') as f:
                 return json.load(f)
+        except UnicodeDecodeError:
+            try:
+                with open(config_path, 'r', encoding='gbk') as f:
+                    return json.load(f)
+            except UnicodeDecodeError:
+                with open(config_path, 'r', encoding='latin-1') as f:
+                    return json.load(f)
         except FileNotFoundError:
             self.logger.error(f"Config file not found: {config_path}")
             raise
@@ -253,7 +260,7 @@ class MothController:
             return False
     
     def _is_windows_path(self, path: str) -> bool:
-        """Check if path is in Windows format (e.g., C:\path or D:\path)"""
+        r"""Check if path is in Windows format (e.g., C:\path or D:\path)"""
         return bool(re.match(r'^[A-Za-z]:[/\\]', path))
     
     def _windows_to_wsl_path(self, windows_path: str) -> str:
@@ -440,8 +447,10 @@ class MothController:
                     for i, new_dir in enumerate(new_dirs):
                         if i > 0:  # Add 1 second cooldown between generations (except for first one)
                             time.sleep(1)
-                        self._process_new_directory(new_dir)
+                        # Add to monitored immediately to prevent duplicate processing
                         self.monitored_directories.add(new_dir)
+                        # Process directory asynchronously with 25-second delay
+                        threading.Thread(target=self._process_new_directory_delayed, args=(new_dir,), daemon=True).start()
                 
                 time.sleep(scan_interval)
                 
@@ -449,9 +458,20 @@ class MothController:
                 self.logger.error(f"Error monitoring directories: {e}")
                 time.sleep(scan_interval)
     
-    def _process_new_directory(self, directory_path: str):
-        """Process a newly detected directory"""
-        self.logger.info(f"New directory detected: {directory_path}")
+    def _process_new_directory_delayed(self, directory_path: str):
+        """Process a newly detected directory with 25-second delay (async)"""
+        self.logger.info(f"Scheduled delayed processing for directory: {directory_path}")
+        
+        # Wait 25 seconds before creating moth
+        self.logger.info(f"Waiting 25 seconds before creating moth from: {directory_path}")
+        time.sleep(25)
+        
+        # Call the immediate processing function
+        self._process_new_directory_immediate(directory_path)
+    
+    def _process_new_directory_immediate(self, directory_path: str):
+        """Process a directory immediately without delay"""
+        self.logger.info(f"Processing directory: {directory_path}")
         
         # Construct texture path
         texture_pattern = self.config["monitoring"]["texture_path_pattern"]
@@ -467,6 +487,14 @@ class MothController:
             self._create_moth_from_texture(directory_path, texture_path, prompt_text)
         else:
             self.logger.warning(f"Texture file not found: {texture_path}")
+            # Retry check after a short delay in case file is still being written
+            self.logger.info(f"Retrying texture file check in 5 seconds for: {directory_path}")
+            time.sleep(5)
+            if os.path.exists(texture_path):
+                prompt_text = self._read_prompt_file(prompt_path)
+                self._create_moth_from_texture(directory_path, texture_path, prompt_text)
+            else:
+                self.logger.error(f"Texture file still not found after retry: {texture_path}")
     
     def _read_prompt_file(self, prompt_path: str) -> str:
         """Read prompt text from prompt.txt file"""

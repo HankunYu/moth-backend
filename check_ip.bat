@@ -59,7 +59,7 @@ echo.
 :: Update config.json using PowerShell
 echo Updating config.json...
 echo Executing PowerShell command...
-powershell.exe -ExecutionPolicy Bypass -Command "& {try {$config = Get-Content 'config.json' | ConvertFrom-Json; $config.udp_client.host = '!host_ip!'; $config.ollama.host = 'http://!host_ip!:11434'; $config | ConvertTo-Json -Depth 10 | Set-Content 'config.json'; Write-Host 'Config.json updated successfully'} catch {Write-Host 'Error updating config.json:' $_.Exception.Message; exit 1}}"
+powershell.exe -ExecutionPolicy Bypass -Command "& {try {$config = Get-Content 'config.json' -Encoding UTF8 | ConvertFrom-Json; $config.udp_client.host = '!host_ip!'; $config.ollama.host = 'http://!host_ip!:11434'; $config | ConvertTo-Json -Depth 10 | Set-Content 'config.json' -Encoding UTF8; Write-Host 'Config.json updated successfully'} catch {Write-Host 'Error updating config.json:' $_.Exception.Message; exit 1}}"
 
 if errorlevel 1 (
     echo Failed to update config.json
@@ -74,7 +74,7 @@ echo Ollama Host: http://!host_ip!:11434
 :: Update Unity config file
 echo.
 echo Updating Unity config file...
-powershell.exe -ExecutionPolicy Bypass -Command "& {try {$config = Get-Content 'config.json' | ConvertFrom-Json; $unityConfigPath = $config.unity.config_path; Write-Host 'Unity config path:' $unityConfigPath; if (Test-Path (Split-Path $unityConfigPath)) {$unityConfig = @{'ipAddress' = '!wsl_ip!'; 'sendPort' = 8888; 'receivePort' = 8889}; $unityConfig | ConvertTo-Json | Set-Content $unityConfigPath; Write-Host 'Unity config updated successfully'} else {Write-Host 'Unity config directory does not exist:' (Split-Path $unityConfigPath)}} catch {Write-Host 'Error updating Unity config:' $_.Exception.Message}}"
+powershell.exe -ExecutionPolicy Bypass -Command "& {try {$config = Get-Content 'config.json' -Encoding UTF8 | ConvertFrom-Json; $unityConfigPath = $config.unity.config_path; Write-Host 'Unity config path:' $unityConfigPath; if (Test-Path (Split-Path $unityConfigPath)) {$unityConfig = @{'ipAddress' = '!wsl_ip!'; 'sendPort' = 8888; 'receivePort' = 8889}; $unityConfig | ConvertTo-Json | Set-Content $unityConfigPath -Encoding UTF8; Write-Host 'Unity config updated successfully'} else {Write-Host 'Unity config directory does not exist:' (Split-Path $unityConfigPath)}} catch {Write-Host 'Error updating Unity config:' $_.Exception.Message}}"
 
 echo Unity config update completed
 
