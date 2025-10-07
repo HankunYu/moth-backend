@@ -41,6 +41,7 @@ class MothInfo:
     death_reason: str = None  # Reason for death
     is_breeding: bool = False  # Whether moth is currently breeding
     breeding_start_time: float = None  # When breeding started
+    generation: int = 1  # Generation number (1=original, 2=first offspring, 3=second offspring, etc.)
 
 class MothController:
     def __init__(self, config_path: str = "config.json"):
@@ -418,6 +419,9 @@ class MothController:
         self.logger.info(f"Starting directory monitoring: {watch_dir}")
         self.logger.info(f"Debug mode: {'enabled' if self.debug_mode else 'disabled'} - {'processing all directories' if self.debug_mode else 'only processing directories from today'}")
         
+        # Check for initial moths on startup
+        self._check_and_create_initial_moths(watch_dir)
+        
         while self.is_running:
             try:
                 if watch_dir.exists():
@@ -495,6 +499,90 @@ class MothController:
                 self._create_moth_from_texture(directory_path, texture_path, prompt_text)
             else:
                 self.logger.error(f"Texture file still not found after retry: {texture_path}")
+    
+    def _check_and_create_initial_moths(self, watch_dir: Path):
+        """Check for initial moths on startup, fallback to yesterday's directories if no today's directories found"""
+        try:
+            if not watch_dir.exists():
+                self.logger.warning(f"Watch directory does not exist: {watch_dir}")
+                return
+            
+            # Get all directories
+            all_dirs = [d for d in watch_dir.iterdir() if d.is_dir()]
+            
+            # Check for today's directories
+            today_dirs = []
+            for dir_path in all_dirs:
+                dir_name = dir_path.name
+                if self._is_directory_from_today(dir_name):
+                    today_dirs.append(dir_path)
+            
+            if today_dirs:
+                self.logger.info(f"Found {len(today_dirs)} directories from today, processing them as initial moths")
+                for dir_path in today_dirs[:3]:  # Limit to first 3 for initial moths
+                    self._create_initial_moth_from_directory(str(dir_path), "today_initial")
+                    self.monitored_directories.add(str(dir_path))
+            else:
+                self.logger.info("No directories from today found, looking for yesterday's directories")
+                yesterday_dirs = self._get_yesterday_directories(all_dirs)
+                
+                if yesterday_dirs:
+                    self.logger.info(f"Found {len(yesterday_dirs)} directories from yesterday, using 3 as initial moths")
+                    for dir_path in yesterday_dirs[:3]:  # Take first 3 from yesterday
+                        self.logger.info(f"Creating initial moth from yesterday's directory: {dir_path}")
+                        self._create_initial_moth_from_directory(str(dir_path), "yesterday_initial")
+                        # Don't add to monitored_directories since these are old directories
+                else:
+                    self.logger.warning("No suitable directories found for initial moths")
+                    
+        except Exception as e:
+            self.logger.error(f"Error checking for initial moths: {e}")
+    
+    def _get_yesterday_directories(self, all_dirs: list) -> list:
+        """Get directories from yesterday, sorted by modification time"""
+        try:
+            # Get yesterday's date
+            yesterday = time.localtime(time.time() - 24 * 3600)  # 24 hours ago
+            yesterday_str = f"{yesterday.tm_year:04d}{yesterday.tm_mon:02d}{yesterday.tm_mday:02d}"
+            
+            yesterday_dirs = []
+            for dir_path in all_dirs:
+                dir_name = dir_path.name
+                if len(dir_name) >= 8 and dir_name[:8] == yesterday_str:
+                    # Verify it has required files
+                    texture_pattern = self.config["monitoring"]["texture_path_pattern"]
+                    texture_path = os.path.join(str(dir_path), texture_pattern)
+                    if os.path.exists(texture_path):
+                        yesterday_dirs.append(dir_path)
+            
+            # Sort by modification time (newest first)
+            yesterday_dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+            
+            self.logger.info(f"Found {len(yesterday_dirs)} valid directories from yesterday ({yesterday_str})")
+            return yesterday_dirs
+            
+        except Exception as e:
+            self.logger.error(f"Error getting yesterday's directories: {e}")
+            return []
+    
+    def _create_initial_moth_from_directory(self, directory_path: str, source: str):
+        """Create initial moth from directory without delay"""
+        self.logger.info(f"Creating initial moth from directory: {directory_path}")
+        
+        # Construct texture path
+        texture_pattern = self.config["monitoring"]["texture_path_pattern"]
+        texture_path = os.path.join(directory_path, texture_pattern)
+        
+        # Construct prompt path
+        prompt_path = os.path.join(directory_path, "prompt.txt")
+        
+        # Check if texture file exists
+        if os.path.exists(texture_path):
+            # Read prompt text
+            prompt_text = self._read_prompt_file(prompt_path)
+            self._create_moth_from_texture(directory_path, texture_path, prompt_text, source)
+        else:
+            self.logger.warning(f"Texture file not found for initial moth: {texture_path}")
     
     def _read_prompt_file(self, prompt_path: str) -> str:
         """Read prompt text from prompt.txt file"""
@@ -585,7 +673,7 @@ class MothController:
         self.logger.info(f"Using fallback prompt: {cleaned_fallback}")
         return cleaned_fallback
     
-    def _create_moth_from_texture(self, directory: str, texture_path: str, prompt: str = ""):
+    def _create_moth_from_texture(self, directory: str, texture_path: str, prompt: str = "", source: str = "new_directory"):
         """Create a new moth from texture file"""
         if len(self.moths) >= self.max_moths:
             self.logger.warning("Maximum moth limit reached, skipping creation")
@@ -620,7 +708,7 @@ class MothController:
                 "texture_path": texture_path,
                 "prompt": prompt,
                 "directory": directory,
-                "source": "new_directory"
+                "source": source
             })
             self.logger.info(f"Created new moth: {moth_id} with texture: {texture_path}")
         else:
@@ -705,6 +793,10 @@ class MothController:
                 
             # Skip if moth is currently breeding
             if moth.is_breeding:
+                continue
+            
+            # Skip third generation moths (generation >= 3)
+            if moth.generation >= 3:
                 continue
             
             # Check breeding cooldown
@@ -822,6 +914,11 @@ class MothController:
             self.logger.warning(f"One or both moths have already mated: {moth_id1}, {moth_id2}")
             return False
         
+        # Check if either moth is third generation or higher
+        if moth1.generation >= 3 or moth2.generation >= 3:
+            self.logger.warning(f"Third generation moths cannot breed: {moth_id1} (gen {moth1.generation}), {moth_id2} (gen {moth2.generation})")
+            return False
+        
         success = self.udp_client.mating_moth(moth_id1, moth_id2)
         
         if success:
@@ -888,19 +985,45 @@ class MothController:
             moth2 = self.moths[moth_id2]
             
             # Calculate breeding duration and extend lifespan accordingly
+            breeding_life_bonus = 30  # 30 seconds breeding bonus
+            
             if moth1.is_breeding and moth1.breeding_start_time:
                 breeding_duration = current_time - moth1.breeding_start_time
-                moth1.current_lifespan += breeding_duration
+                total_extension = breeding_duration + breeding_life_bonus
+                old_lifespan = moth1.current_lifespan
+                moth1.current_lifespan += total_extension
                 moth1.is_breeding = False
                 moth1.breeding_start_time = None
-                self.logger.info(f"Moth {moth_id1[:8]} finished breeding, lifespan extended by {breeding_duration:.1f}s")
+                
+                # Record breeding bonus event
+                self._record_event("breeding_bonus", moth_id1, {
+                    "breeding_duration": breeding_duration,
+                    "bonus_seconds": breeding_life_bonus,
+                    "total_extension": total_extension,
+                    "old_lifespan": old_lifespan,
+                    "new_lifespan": moth1.current_lifespan
+                })
+                
+                self.logger.info(f"Moth {moth_id1[:8]} finished breeding, lifespan extended by {breeding_duration:.1f}s + {breeding_life_bonus}s bonus = {total_extension:.1f}s total")
             
             if moth2.is_breeding and moth2.breeding_start_time:
                 breeding_duration = current_time - moth2.breeding_start_time
-                moth2.current_lifespan += breeding_duration
+                total_extension = breeding_duration + breeding_life_bonus
+                old_lifespan = moth2.current_lifespan
+                moth2.current_lifespan += total_extension
                 moth2.is_breeding = False
                 moth2.breeding_start_time = None
-                self.logger.info(f"Moth {moth_id2[:8]} finished breeding, lifespan extended by {breeding_duration:.1f}s")
+                
+                # Record breeding bonus event
+                self._record_event("breeding_bonus", moth_id2, {
+                    "breeding_duration": breeding_duration,
+                    "bonus_seconds": breeding_life_bonus,
+                    "total_extension": total_extension,
+                    "old_lifespan": old_lifespan,
+                    "new_lifespan": moth2.current_lifespan
+                })
+                
+                self.logger.info(f"Moth {moth_id2[:8]} finished breeding, lifespan extended by {breeding_duration:.1f}s + {breeding_life_bonus}s bonus = {total_extension:.1f}s total")
     
     def _generate_offspring_texture(self, parent1_texture: str, parent2_texture: str) -> str:
         """Generate new texture by blending two parent textures using genetic algorithm"""
@@ -949,6 +1072,9 @@ class MothController:
         parent2 = self.moths[parent2_id]
         offspring_prompt = self._merge_prompts_with_ollama(parent1.prompt, parent2.prompt)
         
+        # Calculate offspring generation (max of parents + 1)
+        offspring_generation = max(parent1.generation, parent2.generation) + 1
+        
         # Create moth info for offspring
         offspring_info = MothInfo(
             moth_id=offspring_moth_id,
@@ -956,7 +1082,8 @@ class MothController:
             birth_time=time.time(),
             directory=f"offspring_from_{parent1_id[:8]}_{parent2_id[:8]}",
             prompt=offspring_prompt,
-            current_lifespan=self.base_lifespan
+            current_lifespan=self.base_lifespan,
+            generation=offspring_generation
         )
         
         # Save offspring prompt file alongside texture
@@ -978,7 +1105,10 @@ class MothController:
                 "parent2_id": parent2_id,
                 "texture_path": offspring_texture,
                 "prompt": offspring_prompt,
-                "source": "breeding"
+                "source": "breeding",
+                "generation": offspring_generation,
+                "parent1_generation": parent1.generation,
+                "parent2_generation": parent2.generation
             })
             self.logger.info(f"Created offspring moth: {offspring_moth_id} from parents {parent1_id} + {parent2_id}")
             return offspring_moth_id
@@ -1036,10 +1166,13 @@ Generated at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
             death_events = [e for e in self.events if e.event_type == "death"]
             mating_events = [e for e in self.events if e.event_type == "mating"]
             lifespan_extension_events = [e for e in self.events if e.event_type == "lifespan_extension"]
+            breeding_bonus_events = [e for e in self.events if e.event_type == "breeding_bonus"]
             
-            # Count breeding vs new directory births
+            # Count different types of births
             breeding_births = sum(1 for e in birth_events if e.details.get("source") == "breeding")
             new_directory_births = sum(1 for e in birth_events if e.details.get("source") == "new_directory")
+            today_initial_births = sum(1 for e in birth_events if e.details.get("source") == "today_initial")
+            yesterday_initial_births = sum(1 for e in birth_events if e.details.get("source") == "yesterday_initial")
             
             # Calculate unique mating pairs (each mating creates 2 events)
             unique_matings = len(mating_events) // 2
@@ -1068,9 +1201,12 @@ Generated at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
             report_lines.append(f"| 存活蛾子 | {alive_moths} |")
             report_lines.append(f"| 死亡蛾子 | {dead_moths} |")
             report_lines.append(f"| 从新目录诞生 | {new_directory_births} |")
+            report_lines.append(f"| 今日初始蛾子 | {today_initial_births} |")
+            report_lines.append(f"| 昨日初始蛾子 | {yesterday_initial_births} |")
             report_lines.append(f"| 通过繁殖诞生 | {breeding_births} |")
             report_lines.append(f"| 总交配次数 | {unique_matings} |")
             report_lines.append(f"| 寿命延长次数 | {len(lifespan_extension_events)} |")
+            report_lines.append(f"| 繁殖奖励次数 | {len(breeding_bonus_events)} |")
             report_lines.append("")
             
             # Death reasons
@@ -1146,6 +1282,12 @@ Generated at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
                     old_lifespan = event.details.get("old_lifespan", 0)
                     new_lifespan = event.details.get("new_lifespan", 0)
                     report_lines.append(f"- **{event_time}** - ⏰ **寿命延长**: `{moth_prompt}` ({old_lifespan:.1f}s → {new_lifespan:.1f}s, 原因: {reason})")
+                
+                elif event.event_type == "breeding_bonus":
+                    breeding_duration = event.details.get("breeding_duration", 0)
+                    bonus_seconds = event.details.get("bonus_seconds", 0)
+                    total_extension = event.details.get("total_extension", 0)
+                    report_lines.append(f"- **{event_time}** - 🎁 **繁殖奖励**: `{moth_prompt}` (繁殖{breeding_duration:.1f}s + 奖励{bonus_seconds}s = 总计{total_extension:.1f}s)")
             
             report_lines.append("")
             report_lines.append("---")
@@ -1244,7 +1386,8 @@ Generated at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
                 "remaining_lifespan": round(remaining_lifespan, 2),
                 "lifespan_extensions": moth_info.lifespan_extensions,
                 "is_breeding": moth_info.is_breeding,
-                "breeding_start_time": moth_info.breeding_start_time
+                "breeding_start_time": moth_info.breeding_start_time,
+                "generation": moth_info.generation
             }
         return result
 
