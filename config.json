@@ -5,7 +5,7 @@
                        "scan_interval":  1.0
                    },
     "udp_client":  {
-                       "host":  "192.168.50.111",
+                       "host":  "127.0.0.1",
                        "send_port":  8889,
                        "receive_port":  8888,
                        "buffer_size":  1024,
@@ -38,7 +38,7 @@
     "ollama":  {
                    "enabled":  true,
                    "host":  "http://127.0.0.1:11434",
-                   "model":  "deepseek-r1:1.5b",
+                   "model":  "deepseek-r1:7b",
                    "timeout":  30,
                    "prompt_template":  "帮我融合两个句子成一句话,要求语义通顺,不要使用关联词关联两句话,而是将他们的意思混在一起,生成句子要像是一个新闻标题并且要简短. 只回复我句子内容不带其他任何东西,不要使用markdown语法.句子1: {prompt1} 句子2: {prompt2}"
                },
@@ -47,7 +47,7 @@
                     "log_file":  "moth_controller.log"
                 },
     "unity":  {
-                  "config_path":  "E:\\GitHub\\Moth\\Build\\Moth_Data\\StreamingAssets\\udp_config.json"
+                  "config_path":  "C:/Users/KmcyD/GitHub/Moth/Assets/StreamingAssets/udp_config.json"
               },
     "debug_mode": true
 }

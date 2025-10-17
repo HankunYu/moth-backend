@@ -66,6 +66,7 @@ class MothController:
         self.monitor_thread = None
         self.lifecycle_thread = None
         self.breeding_thread = None
+        self.dataset_thread = None
         
         # Event tracking for reports
         self.events: list[MothEvent] = []
@@ -112,6 +113,13 @@ class MothController:
         # Debug mode settings
         self.debug_mode = self.config.get("debug_mode", True)
         
+        monitoring_config = self.config.get("monitoring", {})
+        self.dataset_spawn_interval = monitoring_config.get("dataset_spawn_interval_seconds", 60)
+        self.texture_dataset_entries: list[dict] = []
+        self.texture_dataset_base_dir = ""
+        self.texture_dataset_path = ""
+        self._load_texture_dataset_entries()
+        
         # Perform startup self-check
         self._perform_startup_selfcheck()
         
@@ -129,6 +137,7 @@ class MothController:
         
     def _load_config(self, config_path: str) -> dict:
         """Load configuration from JSON file"""
+        logger = getattr(self, "logger", logging.getLogger(__name__))
         try:
             with open(config_path, 'r', encoding='utf-8-sig') as f:
                 return json.load(f)
@@ -140,10 +149,10 @@ class MothController:
                 with open(config_path, 'r', encoding='latin-1') as f:
                     return json.load(f)
         except FileNotFoundError:
-            self.logger.error(f"Config file not found: {config_path}")
+            logger.error(f"Config file not found: {config_path}")
             raise
         except json.JSONDecodeError as e:
-            self.logger.error(f"Invalid JSON in config file: {e}")
+            logger.error(f"Invalid JSON in config file: {e}")
             raise
     
     def setup_logging(self):
@@ -317,6 +326,164 @@ class MothController:
         
         return path
     
+    def _resolve_dataset_path(self, raw_path: str) -> str:
+        """Resolve dataset-provided paths to absolute filesystem paths"""
+        if not raw_path:
+            return ""
+        
+        # Handle explicit Windows-style absolute paths
+        if self._is_windows_path(raw_path):
+            return self._windows_to_wsl_path(raw_path)
+        
+        normalized = raw_path.replace("\\", "/").strip()
+        
+        # Remove leading ./
+        if normalized.startswith("./"):
+            normalized = normalized[2:]
+        elif normalized.startswith("."):
+            normalized = normalized[1:]
+        
+        base_dir = self.texture_dataset_base_dir or os.path.dirname(self.texture_dataset_path) or ""
+        
+        if os.path.isabs(normalized):
+            candidate_path = normalized
+        elif base_dir:
+            candidate_path = os.path.join(base_dir, normalized)
+        else:
+            candidate_path = os.path.abspath(normalized)
+        
+        candidate_path = os.path.normpath(candidate_path)
+        
+        # Convert potential Windows separators when running under WSL
+        if self._is_wsl_environment() and '\\' in candidate_path:
+            candidate_path = self._windows_to_wsl_path(candidate_path)
+        
+        return candidate_path
+    
+    def _load_texture_dataset_entries(self):
+        """Load texture dataset entries for random moth spawning"""
+        monitoring_config = self.config.get("monitoring", {})
+        dataset_path = monitoring_config.get("texture_dataset_path")
+        
+        if not dataset_path:
+            dataset_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "liangzhu_cleaned",
+                "texture_dataset.json"
+            )
+        
+        dataset_path = self._ensure_absolute_path(dataset_path)
+        self.texture_dataset_path = dataset_path
+        self.texture_dataset_entries = []
+        
+        if not os.path.exists(dataset_path):
+            self.logger.warning(f"Texture dataset file not found: {dataset_path}")
+            return
+        
+        # Try multiple encodings to load dataset content
+        dataset_data = None
+        encodings = ["utf-8", "utf-8-sig", "gbk", "gb2312", "latin-1"]
+        
+        for encoding in encodings:
+            try:
+                with open(dataset_path, "r", encoding=encoding) as f:
+                    dataset_data = json.load(f)
+                self.logger.debug(f"Loaded texture dataset using {encoding} encoding")
+                break
+            except UnicodeDecodeError:
+                continue
+            except json.JSONDecodeError as e:
+                self.logger.error(f"Invalid JSON in texture dataset {dataset_path}: {e}")
+                return
+        
+        if dataset_data is None:
+            self.logger.error(f"Failed to load texture dataset with available encodings: {dataset_path}")
+            return
+        
+        self.texture_dataset_base_dir = os.path.dirname(dataset_path)
+        
+        valid_entries = []
+        for entry in dataset_data:
+            if not isinstance(entry, dict):
+                continue
+            
+            raw_texture_path = entry.get("image_path")
+            resolved_texture_path = self._resolve_dataset_path(raw_texture_path)
+            
+            if not resolved_texture_path or not os.path.exists(resolved_texture_path):
+                self.logger.debug(f"Skipping dataset entry with missing texture: {raw_texture_path}")
+                continue
+            
+            raw_directory_path = entry.get("folder_path")
+            resolved_directory_path = (
+                self._resolve_dataset_path(raw_directory_path) if raw_directory_path else os.path.dirname(resolved_texture_path)
+            )
+            
+            prompt_text = entry.get("prompt", "") or ""
+            if prompt_text:
+                prompt_text = self._clean_prompt_content(prompt_text)
+            
+            valid_entries.append({
+                "texture_path": resolved_texture_path,
+                "prompt": prompt_text,
+                "directory": resolved_directory_path,
+                "raw": entry
+            })
+        
+        self.texture_dataset_entries = valid_entries
+        
+        if valid_entries:
+            self.logger.info(f"Loaded {len(valid_entries)} entries from texture dataset: {dataset_path}")
+        else:
+            self.logger.warning(f"No valid entries found in texture dataset: {dataset_path}")
+    
+    def _sleep_with_stop(self, duration: float):
+        """Sleep in short intervals so the loop can exit promptly when stopping"""
+        if duration <= 0:
+            return
+        
+        end_time = time.time() + duration
+        while self.is_running and time.time() < end_time:
+            remaining = end_time - time.time()
+            time.sleep(max(0.1, min(1.0, remaining)))
+    
+    def _spawn_dataset_moth(self, source: str = "texture_dataset") -> bool:
+        """Spawn a moth using a random entry from the texture dataset"""
+        if not self.texture_dataset_entries:
+            self.logger.debug("Texture dataset is empty, skipping dataset-based spawn")
+            return False
+        
+        alive_count = sum(1 for moth in self.moths.values() if moth.is_alive)
+        if alive_count >= self.max_moths:
+            self.logger.debug("Maximum moth population reached, skipping dataset-based spawn")
+            return False
+        
+        entry = random.choice(self.texture_dataset_entries)
+        texture_path = entry.get("texture_path")
+        
+        if not texture_path or not os.path.exists(texture_path):
+            self.logger.warning(f"Dataset texture missing on disk, skipping entry: {texture_path}")
+            return False
+        
+        prompt_text = entry.get("prompt", "") or ""
+        directory = entry.get("directory") or os.path.dirname(texture_path)
+        
+        self.logger.info(f"Spawning dataset-based moth from texture: {texture_path}")
+        self._create_moth_from_texture(directory, texture_path, prompt_text, source)
+        return True
+    
+    def _dataset_spawn_loop(self):
+        """Continuously spawn dataset-based moths at configured intervals"""
+        self.logger.info(f"Dataset spawn loop started with interval {self.dataset_spawn_interval} seconds")
+        
+        while self.is_running:
+            try:
+                self._spawn_dataset_moth(source="dataset_interval")
+            except Exception as e:
+                self.logger.error(f"Error spawning dataset-based moth: {e}")
+            
+            self._sleep_with_stop(self.dataset_spawn_interval)
+    
     def _is_directory_from_today(self, directory_name: str) -> bool:
         """Check if directory name indicates it's from today based on format: YYYYMMDD_HHMMSS"""
         try:
@@ -387,6 +554,11 @@ class MothController:
             self.breeding_thread = threading.Thread(target=self._manage_auto_breeding, daemon=True)
             self.breeding_thread.start()
         
+        # Start dataset-based spawn thread
+        if self.dataset_spawn_interval and self.dataset_spawn_interval > 0:
+            self.dataset_thread = threading.Thread(target=self._dataset_spawn_loop, daemon=True)
+            self.dataset_thread.start()
+        
         self.logger.info("Moth Controller started")
         return True
     
@@ -394,6 +566,9 @@ class MothController:
         """Stop the moth controller"""
         self.is_running = False
         self.udp_client.stop()
+        
+        if self.dataset_thread and self.dataset_thread.is_alive():
+            self.dataset_thread.join(timeout=2)
         
         # Generate and save session report
         self._save_session_report()
@@ -477,6 +652,10 @@ class MothController:
         """Process a directory immediately without delay"""
         self.logger.info(f"Processing directory: {directory_path}")
         
+        if self.texture_dataset_entries:
+            self.logger.debug(f"Dataset-based spawning enabled; skipping direct import from directory {directory_path}")
+            return
+        
         # Construct texture path
         texture_pattern = self.config["monitoring"]["texture_path_pattern"]
         texture_path = os.path.join(directory_path, texture_pattern)
@@ -503,6 +682,21 @@ class MothController:
     def _check_and_create_initial_moths(self, watch_dir: Path):
         """Check for initial moths on startup, fallback to yesterday's directories if no today's directories found"""
         try:
+            if self.texture_dataset_entries:
+                self.logger.info("Using texture dataset to create initial moths")
+                initial_target = min(3, len(self.texture_dataset_entries))
+                created = 0
+                
+                for _ in range(initial_target):
+                    if self._spawn_dataset_moth(source="initial_dataset"):
+                        created += 1
+                
+                if created > 0:
+                    self.logger.info(f"Created {created} initial dataset-based moth(s)")
+                    return
+                
+                self.logger.warning("Failed to create initial moths from texture dataset, falling back to directory scan")
+            
             if not watch_dir.exists():
                 self.logger.warning(f"Watch directory does not exist: {watch_dir}")
                 return
