@@ -1,11 +1,11 @@
 {
     "monitoring":  {
-                       "watch_directory":  "./example",
-                       "texture_path_pattern":  "./mothtexture/generated_textures_000_2000.png",
+                       "watch_directory":  "./liangzhu_cleaned/mimicrylib1",
+                       "texture_path_pattern":  "./texture.png",
                        "scan_interval":  1.0
                    },
     "udp_client":  {
-                       "host":  "192.168.50.111",
+                       "host":  "127.0.0.1",
                        "send_port":  8889,
                        "receive_port":  8888,
                        "buffer_size":  1024,

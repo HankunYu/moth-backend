@@ -8,8 +8,11 @@ import requests
 import random
 import re
 import subprocess
+import atexit
+import signal
+import queue
 from pathlib import Path
-from typing import Dict, Set
+from typing import Dict, Set, Optional
 from dataclasses import dataclass
 from udp_bridge_client import UDPBridgeClient, UDPConfig
 from mask import GeneticMaskBlender
@@ -66,6 +69,7 @@ class MothController:
         self.monitor_thread = None
         self.lifecycle_thread = None
         self.breeding_thread = None
+        self._stopped = False
         
         # Event tracking for reports
         self.events: list[MothEvent] = []
@@ -103,17 +107,37 @@ class MothController:
         self.allow_multiple_breeding = self.config["moth_settings"]["allow_multiple_breeding"]
         
         # Ollama settings
-        self.ollama_enabled = self.config["ollama"]["enabled"]
+        self._ollama_requested_enabled = self.config["ollama"]["enabled"]
+        self.ollama_enabled = self._ollama_requested_enabled
         self.ollama_host = self.config["ollama"]["host"]
         self.ollama_model = self.config["ollama"]["model"]
         self.ollama_timeout = self.config["ollama"]["timeout"]
         self.ollama_prompt_template = self.config["ollama"]["prompt_template"]
+        self.ollama_reconnect_interval = max(
+            5, self.config["ollama"].get("reconnect_interval_seconds", 60)
+        )
+        self._ollama_monitor_stop = threading.Event()
+        self._ollama_monitor_thread = None
         
         # Debug mode settings
         self.debug_mode = self.config.get("debug_mode", True)
+        monitoring_settings = self.config.get("monitoring", {})
+        self.directory_settle_delay = max(
+            0.0, float(monitoring_settings.get("generation_delay_seconds", 0.0))
+        )
+        self.min_generation_interval = max(
+            10.0, float(monitoring_settings.get("min_generation_interval_seconds", 10.0))
+        )
+        self._generation_lock = threading.Lock()
+        self._generation_stop = threading.Event()
+        self._generation_queue = queue.Queue()
+        self._generation_thread: Optional[threading.Thread] = None
+        self._last_generation_time = 0.0
         
         # Perform startup self-check
         self._perform_startup_selfcheck()
+        self._start_ollama_monitor()
+        self._register_exit_handlers()
         
         self.logger.info("Moth Controller initialized")
     
@@ -170,7 +194,7 @@ class MothController:
             self.logger.info("Testing Ollama connectivity...")
             if not self._test_ollama_connection():
                 self.logger.error("Ollama connectivity test failed! Disabling Ollama...")
-                self.ollama_enabled = False
+                self._disable_ollama("startup connectivity test failed")
             else:
                 self.logger.info("Ollama connectivity test passed")
         else:
@@ -190,6 +214,167 @@ class MothController:
             self.logger.info(f"Created breeding output directory: {self.breeding_output_dir}")
         
         self.logger.info("Startup self-check completed")
+
+    def _register_exit_handlers(self):
+        """Ensure shutdown hooks are in place so session报告不会丢失"""
+        try:
+            atexit.register(self._handle_process_exit)
+        except Exception as exc:
+            if hasattr(self, "logger"):
+                self.logger.warning(f"无法注册退出清理钩子: {exc}")
+        
+        for signal_name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+            sig = getattr(signal, signal_name, None)
+            if sig is None:
+                continue
+            try:
+                signal.signal(sig, self._handle_signal_exit)
+            except (ValueError, OSError, AttributeError):
+                continue
+
+    def _handle_process_exit(self):
+        """atexit 钩子: 进程结束时保存报告"""
+        if not getattr(self, "_stopped", False):
+            try:
+                self.logger.info("检测到进程退出，正在保存会话报告")
+            except Exception:
+                pass
+        self.stop()
+
+    def _handle_signal_exit(self, signum, frame):
+        """信号处理: 收到关闭信号时优雅地停止"""
+        try:
+            self.logger.warning(f"收到退出信号 {signum}，正在安全停止")
+        except Exception:
+            pass
+        self.stop()
+        raise SystemExit(0)
+
+    def _start_ollama_monitor(self):
+        """Start background monitor that restores Ollama when connectivity returns"""
+        if not self._ollama_requested_enabled:
+            return
+        if self._ollama_monitor_thread and self._ollama_monitor_thread.is_alive():
+            return
+        self._ollama_monitor_stop.clear()
+        self._ollama_monitor_thread = threading.Thread(
+            target=self._monitor_ollama_connectivity,
+            name="OllamaMonitor",
+            daemon=True,
+        )
+        self._ollama_monitor_thread.start()
+
+    def _monitor_ollama_connectivity(self):
+        """Periodically retry Ollama connectivity while integration is disabled"""
+        while not self._ollama_monitor_stop.is_set():
+            if not self.ollama_enabled and self._ollama_requested_enabled:
+                self.logger.debug("Attempting to re-establish Ollama connectivity")
+                if self._test_ollama_connection():
+                    self.ollama_enabled = True
+                    self.logger.info("Ollama connectivity restored; re-enabling integration")
+            self._ollama_monitor_stop.wait(self.ollama_reconnect_interval)
+
+    def _disable_ollama(self, reason: str):
+        """Disable Ollama integration until the monitor detects a healthy connection"""
+        if not self._ollama_requested_enabled:
+            return
+        if self.ollama_enabled:
+            self.ollama_enabled = False
+            self.logger.warning(f"Ollama temporarily disabled: {reason}")
+
+    def _start_generation_worker(self):
+        """Ensure the background worker that sequences moth creation is running"""
+        if self._generation_thread and self._generation_thread.is_alive():
+            return
+        self._generation_stop.clear()
+        self._generation_thread = threading.Thread(
+            target=self._run_generation_queue,
+            name="MothGenerationQueue",
+            daemon=True,
+        )
+        self._generation_thread.start()
+
+    def _enqueue_generation_task(
+        self,
+        directory_path: str,
+        source: str = "new_directory",
+        settle_delay: Optional[float] = None,
+    ):
+        """Queue a directory for moth generation with enforced spacing"""
+        if settle_delay is None:
+            settle_delay = self.directory_settle_delay
+        delay_seconds = max(0.0, float(settle_delay))
+        task = (time.time(), directory_path, source, delay_seconds)
+        self._generation_queue.put(task)
+        self.logger.debug(
+            "Queued directory for generation: %s (source=%s, delay=%.1fs)",
+            directory_path,
+            source,
+            delay_seconds,
+        )
+
+    def _run_generation_queue(self):
+        """Background worker that enforces ordering and spacing for new moths"""
+        while True:
+            try:
+                task = self._generation_queue.get(timeout=1)
+            except queue.Empty:
+                if self._generation_stop.is_set():
+                    break
+                continue
+
+            if task is None:
+                self._generation_queue.task_done()
+                break
+
+            detected_time, directory_path, source, settle_delay = task
+
+            if not self.is_running:
+                self.logger.debug(
+                    "Skipping queued directory %s because controller is not running",
+                    directory_path,
+                )
+                self._generation_queue.task_done()
+                continue
+
+            extra_delay = max(0.0, settle_delay)
+            if extra_delay > 0:
+                self.logger.debug(
+                    "Applying initial delay of %.1fs for directory %s",
+                    extra_delay,
+                    directory_path,
+                )
+                if self._generation_stop.wait(extra_delay):
+                    self._generation_queue.task_done()
+                    return
+
+            with self._generation_lock:
+                if not self.is_running:
+                    self._generation_queue.task_done()
+                    continue
+
+                if self._last_generation_time > 0:
+                    elapsed = time.time() - self._last_generation_time
+                    if elapsed < self.min_generation_interval:
+                        enforcement_wait = self.min_generation_interval - elapsed
+                        self.logger.info(
+                            "Enforcing %.1fs spacing before generating moth from %s",
+                            enforcement_wait,
+                            directory_path,
+                        )
+                        if self._generation_stop.wait(enforcement_wait):
+                            self._generation_queue.task_done()
+                            return
+
+                self.logger.info(
+                    "Processing scheduled directory: %s (source=%s)",
+                    directory_path,
+                    source,
+                )
+                self._process_new_directory_immediate(directory_path, source=source)
+                self._last_generation_time = time.time()
+
+            self._generation_queue.task_done()
     
     def _test_ollama_connection(self) -> bool:
         """Test Ollama API connectivity and model availability"""
@@ -373,6 +558,8 @@ class MothController:
             return False
         
         self.is_running = True
+        self._last_generation_time = 0.0
+        self._start_generation_worker()
         
         # Start monitoring thread
         self.monitor_thread = threading.Thread(target=self._monitor_directories, daemon=True)
@@ -392,13 +579,44 @@ class MothController:
     
     def stop(self):
         """Stop the moth controller"""
+        if getattr(self, "_stopped", False):
+            return
+
+        self._stopped = True
         self.is_running = False
-        self.udp_client.stop()
+        self._generation_stop.set()
+        try:
+            self._generation_queue.put_nowait(None)
+        except Exception:
+            pass
+        try:
+            if self._generation_thread and self._generation_thread.is_alive():
+                self._generation_thread.join(timeout=2.0)
+        except Exception:
+            pass
+
+        try:
+            if getattr(self, "udp_client", None):
+                self.udp_client.stop()
+        except Exception:
+            pass
+
+        self._ollama_monitor_stop.set()
+        try:
+            if self._ollama_monitor_thread and self._ollama_monitor_thread.is_alive():
+                self._ollama_monitor_thread.join(timeout=2.0)
+        except Exception:
+            pass
         
         # Generate and save session report
-        self._save_session_report()
+        try:
+            self._save_session_report()
+        except Exception as exc:
+            if hasattr(self, "logger"):
+                self.logger.error(f"Error during shutdown report generation: {exc}")
         
-        self.logger.info("Moth Controller stopped")
+        if hasattr(self, "logger"):
+            self.logger.info("Moth Controller stopped")
     
     def _monitor_directories(self):
         """Monitor directories for new subdirectories"""
@@ -453,8 +671,8 @@ class MothController:
                             time.sleep(1)
                         # Add to monitored immediately to prevent duplicate processing
                         self.monitored_directories.add(new_dir)
-                        # Process directory asynchronously with 25-second delay
-                        threading.Thread(target=self._process_new_directory_delayed, args=(new_dir,), daemon=True).start()
+                        # Queue directory so generation worker enforces spacing
+                        self._enqueue_generation_task(new_dir)
                 
                 time.sleep(scan_interval)
                 
@@ -462,18 +680,7 @@ class MothController:
                 self.logger.error(f"Error monitoring directories: {e}")
                 time.sleep(scan_interval)
     
-    def _process_new_directory_delayed(self, directory_path: str):
-        """Process a newly detected directory with 25-second delay (async)"""
-        self.logger.info(f"Scheduled delayed processing for directory: {directory_path}")
-        
-        # Wait 25 seconds before creating moth
-        self.logger.info(f"Waiting 25 seconds before creating moth from: {directory_path}")
-        time.sleep(25)
-        
-        # Call the immediate processing function
-        self._process_new_directory_immediate(directory_path)
-    
-    def _process_new_directory_immediate(self, directory_path: str):
+    def _process_new_directory_immediate(self, directory_path: str, source: str = "new_directory"):
         """Process a directory immediately without delay"""
         self.logger.info(f"Processing directory: {directory_path}")
         
@@ -484,21 +691,44 @@ class MothController:
         # Construct prompt path
         prompt_path = os.path.join(directory_path, "prompt.txt")
         
-        # Check if texture file exists
-        if os.path.exists(texture_path):
-            # Read prompt text
-            prompt_text = self._read_prompt_file(prompt_path)
-            self._create_moth_from_texture(directory_path, texture_path, prompt_text)
-        else:
-            self.logger.warning(f"Texture file not found: {texture_path}")
-            # Retry check after a short delay in case file is still being written
-            self.logger.info(f"Retrying texture file check in 5 seconds for: {directory_path}")
-            time.sleep(5)
-            if os.path.exists(texture_path):
-                prompt_text = self._read_prompt_file(prompt_path)
-                self._create_moth_from_texture(directory_path, texture_path, prompt_text)
-            else:
-                self.logger.error(f"Texture file still not found after retry: {texture_path}")
+        attempt_count = 0
+        while True:
+            if not self.is_running or self._generation_stop.is_set():
+                self.logger.debug(
+                    "Generation aborted while waiting for texture: %s",
+                    texture_path,
+                )
+                return
+
+            if os.path.exists(texture_path) and os.access(texture_path, os.R_OK):
+                if attempt_count:
+                    self.logger.info(
+                        "Texture %s became available after %d seconds",
+                        texture_path,
+                        attempt_count,
+                    )
+                break
+
+            if attempt_count == 0:
+                self.logger.info(
+                    "Texture not ready for %s; polling every 1s until available",
+                    directory_path,
+                )
+            elif attempt_count % 30 == 0:
+                self.logger.info(
+                    "Still waiting for texture %s after %d seconds",
+                    texture_path,
+                    attempt_count,
+                )
+
+            attempt_count += 1
+
+            if self._generation_stop.wait(1.0):
+                return
+
+        # Read prompt text (may be empty if file missing)
+        prompt_text = self._read_prompt_file(prompt_path)
+        self._create_moth_from_texture(directory_path, texture_path, prompt_text, source)
     
     def _check_and_create_initial_moths(self, watch_dir: Path):
         """Check for initial moths on startup, fallback to yesterday's directories if no today's directories found"""
@@ -529,9 +759,9 @@ class MothController:
                 if yesterday_dirs:
                     self.logger.info(f"Found {len(yesterday_dirs)} directories from yesterday, using 3 as initial moths")
                     for dir_path in yesterday_dirs[:3]:  # Take first 3 from yesterday
-                        self.logger.info(f"Creating initial moth from yesterday's directory: {dir_path}")
+                        self.logger.info(f"Scheduling initial moth from yesterday's directory: {dir_path}")
                         self._create_initial_moth_from_directory(str(dir_path), "yesterday_initial")
-                        # Don't add to monitored_directories since these are old directories
+                        self.monitored_directories.add(str(dir_path))
                 else:
                     self.logger.warning("No suitable directories found for initial moths")
                     
@@ -566,21 +796,16 @@ class MothController:
             return []
     
     def _create_initial_moth_from_directory(self, directory_path: str, source: str):
-        """Create initial moth from directory without delay"""
-        self.logger.info(f"Creating initial moth from directory: {directory_path}")
+        """Schedule initial moth creation from an existing directory"""
+        self.logger.info(f"Scheduling initial moth from directory: {directory_path}")
         
         # Construct texture path
         texture_pattern = self.config["monitoring"]["texture_path_pattern"]
         texture_path = os.path.join(directory_path, texture_pattern)
         
-        # Construct prompt path
-        prompt_path = os.path.join(directory_path, "prompt.txt")
-        
-        # Check if texture file exists
+        # Only queue if texture is present; otherwise warn and skip
         if os.path.exists(texture_path):
-            # Read prompt text
-            prompt_text = self._read_prompt_file(prompt_path)
-            self._create_moth_from_texture(directory_path, texture_path, prompt_text, source)
+            self._enqueue_generation_task(directory_path, source=source, settle_delay=0.0)
         else:
             self.logger.warning(f"Texture file not found for initial moth: {texture_path}")
     
@@ -625,9 +850,12 @@ class MothController:
         
         try:
             # Format the prompt using the template
+            safe_prompt1 = prompt1.replace("{", "{{").replace("}", "}}")
+            safe_prompt2 = prompt2.replace("{", "{{").replace("}", "}}")
+
             merged_prompt_request = self.ollama_prompt_template.format(
-                prompt1=prompt1, 
-                prompt2=prompt2
+                prompt1=safe_prompt1,
+                prompt2=safe_prompt2
             )
             
             # Prepare Ollama API request
@@ -661,8 +889,10 @@ class MothController:
                 
         except requests.exceptions.Timeout:
             self.logger.error(f"Ollama request timed out after {self.ollama_timeout}s")
+            self._disable_ollama("request timeout")
         except requests.exceptions.ConnectionError:
             self.logger.error(f"Could not connect to Ollama at {self.ollama_host}")
+            self._disable_ollama("connection error")
         except Exception as e:
             self.logger.error(f"Error calling Ollama API: {e}")
         
@@ -788,11 +1018,26 @@ class MothController:
         eligible_moths = []
         
         for moth in self.moths.values():
+            if moth.current_lifespan is None:
+                continue
+
             if not moth.is_alive:
                 continue
                 
             # Skip if moth is currently breeding
             if moth.is_breeding:
+                continue
+
+            # Ensure enough remaining lifespan before allowing breeding
+            age = current_time - moth.birth_time
+            remaining_lifespan = moth.current_lifespan - age
+            if remaining_lifespan < self.min_remaining_lifespan_for_breeding:
+                self.logger.debug(
+                    "跳过蛾子 %s：剩余寿命 %.1fs 低于阈值 %.1fs",
+                    moth.moth_id[:8],
+                    remaining_lifespan,
+                    self.min_remaining_lifespan_for_breeding,
+                )
                 continue
             
             # Skip third generation moths (generation >= 3)
@@ -1048,7 +1293,7 @@ class MothController:
             best_mask, best_blend = blender.run()
             
             # Resize and save the offspring texture
-            offspring_texture = cv2.resize(best_blend, (400, 400))
+            offspring_texture = cv2.resize(best_blend, (512, 512))
             cv2.imwrite(offspring_path, offspring_texture)
             
             self.logger.info(f"Generated offspring texture: {offspring_path}")
@@ -1231,6 +1476,8 @@ Generated at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
             # Sort events by timestamp
             sorted_events = sorted(self.events, key=lambda x: x.timestamp)
             
+            seen_mating_pairs = set()
+
             for event in sorted_events:
                 event_time = time.strftime('%H:%M:%S', time.localtime(event.timestamp))
                 
@@ -1258,7 +1505,13 @@ Generated at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
                         
                         report_lines.append(f"- **{event_time}** - 🐛 **蛾子诞生**: `{moth_prompt}` (父母: `{parent1_prompt}` + `{parent2_prompt}`)")
                     else:
-                        report_lines.append(f"- **{event_time}** - 🐛 **蛾子诞生**: `{moth_prompt}` (新目录)")
+                        source_labels = {
+                            "new_directory": "新目录",
+                            "today_initial": "今日初始目录",
+                            "yesterday_initial": "昨日初始目录",
+                        }
+                        label = source_labels.get(source, f"来源: {source}")
+                        report_lines.append(f"- **{event_time}** - 🐛 **蛾子诞生**: `{moth_prompt}` ({label})")
                 
                 elif event.event_type == "death":
                     reason = event.details.get("reason", "unknown")
@@ -1269,6 +1522,13 @@ Generated at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
                 elif event.event_type == "mating":
                     partner_id = event.details.get("partner_id", "unknown")
                     breeding_count = event.details.get("moth1_breeding_count", 0)
+                    
+                    # Skip duplicate entry for the same mating pair in the same轮次
+                    pair_key = tuple(sorted([event.moth_id, partner_id]))
+                    unique_key = (pair_key, breeding_count)
+                    if unique_key in seen_mating_pairs:
+                        continue
+                    seen_mating_pairs.add(unique_key)
                     
                     # Get partner prompt
                     partner_prompt = "未知"

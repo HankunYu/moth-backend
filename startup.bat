@@ -7,21 +7,21 @@ echo ===========================================
 echo.
 
 :: Step 1: Update IP configurations
-echo [1/3] Updating IP configurations...
-call check_ip.bat
-if errorlevel 1 (
-    echo Failed to update IP configurations
-    exit /b 1
-)
+@REM echo [1/3] Updating IP configurations...
+@REM call check_ip.bat
+@REM if errorlevel 1 (
+@REM     echo Failed to update IP configurations
+@REM     exit /b 1
+@REM )
 
-echo IP configurations updated successfully!
-echo Waiting 1 second before starting Unity game...
-timeout /t 1 /nobreak >nul
+@REM echo IP configurations updated successfully!
+@REM echo Waiting 1 second before starting Unity game...
+@REM timeout /t 1 /nobreak >nul
 
 :: Step 2: Start Unity game
 
-echo [2/3] Starting Unity game...
-set "UNITY_EXE_PATH=C:\Users\DY\Desktop\Build\Moth.exe"
+echo [2/4] Starting Unity game...
+set "UNITY_EXE_PATH=C:\/Users/Administrator/Desktop\Moth\Moth.exe"
 echo Starting Unity game at: !UNITY_EXE_PATH!
 if exist "!UNITY_EXE_PATH!" (
     start "" "!UNITY_EXE_PATH!"
@@ -32,10 +32,19 @@ if exist "!UNITY_EXE_PATH!" (
     exit /b 1
 )
 
-echo Waiting 2 seconds before starting Python controller...
+echo Waiting 2 seconds before warming up Ollama...
 timeout /t 2 /nobreak >nul
 
-:: Step 3: Start Python controller in WSL
+:: Step 3: Pre-warm Ollama model to avoid cold-start timeouts
+echo [3/4] Pre-warming Ollama model...
+wsl bash -lc "curl -s -X POST -H 'Content-Type: application/json' -d '{\"model\":\"deepseek-r1:1.5b\",\"prompt\":\"warmup\",\"stream\":false}' http://127.0.0.1:11434/api/generate > /dev/null"
+if errorlevel 1 (
+    echo WARNING: Ollama warmup request failed or timed out. Continuing startup...
+) else (
+    echo Ollama warmup completed successfully.
+)
+
+:: Step 4: Start Python controller in WSL
 @echo off
-wsl zsh -c "cd /mnt/c/Users/DY/Desktop/moth-backend && source venv1/bin/activate && python3 moth_controller.py"
+wsl bash -c "cd /mnt/c/Users/Administrator/Desktop/moth-backend && python3 moth_controller.py"
 pause	
